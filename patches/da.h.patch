@@ -1,0 +1,103 @@
+--- original_v49/src/da.h
++++ src/da.h
+@@ -1,8 +1,8 @@
+ /*
+- * da.h : protocole "Direct Access" de FlashFloppy (compatible HxC).
+- * Le Gotek présente au cylindre 255 une piste MFM IBM de 9 secteurs de
+- * 512 octets : secteur 0 = état / commandes, secteurs 1..8 = secteurs
+- * bruts de la clé USB à partir de l'adresse LBA choisie.
++ * da.h: FlashFloppy "Direct Access" protocol (HxC compatible).
++ * At cylinder 255 the Gotek presents an IBM MFM track of nine 512-byte
++ * sectors: sector 0 holds status and commands, sectors 1..8 are raw sectors
++ * of the USB stick starting at the chosen LBA address.
+  */
+ #ifndef DA_H
+ #define DA_H
+@@ -12,53 +12,60 @@
+ #define DA_CYL           255
+ #define DA_SEC_SZ        512
+ #define DA_NR_DATA_SEC   8
++#define DA_BLOCK_SZ      (DA_NR_DATA_SEC * DA_SEC_SZ)
+ 
+ #define DA_CMD_NOP           0
+ #define DA_CMD_SET_LBA       1
+ #define DA_CMD_SELECT_IMAGE  4
+ 
+ struct da_status {
+-    char     fw_ver[13];      /* ex. "FF-v3.44" */
++    char     fw_ver[13];      /* e.g. "FF-v3.44" */
+     uint32_t lba_base;
+     uint8_t  cmd_cnt;
++    uint8_t  write_cnt;       /* data sectors the Gotek has written */
+     uint8_t  last_cmd_status; /* 0 = OK */
+     uint8_t  nr_sec;
+-    uint16_t current_index;   /* emplacement monté (DSKAxxxx) */
++    uint16_t current_index;   /* mounted slot (DSKAxxxx) */
+ };
+ 
+-/* Erreurs */
++/* Errors */
+ #define DA_OK          0
+-#define DA_ERR_NOSIG  -1   /* pas de réponse Direct Access */
+-#define DA_ERR_CMD    -2   /* commande refusée */
+-#define DA_ERR_READ   -3   /* lecture de secteurs impossible */
++#define DA_ERR_NOSIG  -1   /* no Direct Access reply */
++#define DA_ERR_CMD    -2   /* command refused */
++#define DA_ERR_READ   -3   /* sectors could not be read */
+ 
+-int  da_enter(struct da_status *st);       /* positionne la tête sur cyl 255 */
+-void da_leave(void);                       /* retour cyl 0 (=> remontage image) */
++int  da_enter(struct da_status *st);       /* moves the head to cylinder 255 */
++void da_leave(void);                       /* back to cylinder 0 (the image is remounted) */
+ int  da_status(struct da_status *st);
+ int  da_command(uint8_t cmd, const uint8_t *param, unsigned plen,
+                 struct da_status *st);
+-/* Lit 8 secteurs consécutifs de la clé USB à partir de lba. */
++/* Reads 8 consecutive sectors of the USB stick, starting at lba. */
+ int  da_read_lba(uint32_t lba, uint8_t *dst);
+-int  da_select_image(uint16_t slot);
+-#ifdef ENABLE_EXPERIMENTAL_DA_WRITES
+-/* Requires verified file LBA and disposable media; disabled by default. */
+-int da_write_sector_checked(uint32_t lba, const uint8_t *data);
+-#endif
++/* Starts reading the 8 sectors at lba and returns. The next call must be
++ * da_read_lba(), which then takes them (or reads others), or
++ * da_prefetch_cancel(). */
++void da_prefetch(uint32_t lba);
++void da_prefetch_cancel(void);
+ 
+-/* Diagnostic (affiché pendant la lecture de la clé). */
+-struct da_diag {
+-    uint16_t reads, nosync, writes;
+-    uint16_t idam, dam_ok, crc_err, status_ok;
+-    uint16_t cmd_ok, cmd_retry, lba_ok;
+-    uint16_t last_sync;          /* nb de 0x4489 dans la dernière lecture */
+-    uint16_t last_w[6];          /* premiers mots de la dernière lecture */
+-    uint32_t last_lba;
+-};
+-extern struct da_diag da_diag;
+-extern void (*da_hook)(void);    /* appelé après chaque accès disque */
++/*
++ * Block cache, used only while an ADF is being launched. da_cache_start()
++ * empties it, so every launch works from data read during that launch.
++ * While it is on, da_read_lba() uses it too.
++ */
++void da_cache_start(void);
++void da_cache_stop(void);
++/* The 8 sectors at base (a multiple of 8), or NULL if they can't be read.
++ * fresh: only accept data read from the stick after the last sector write. */
++const uint8_t *da_block(uint32_t base, int fresh);
++
++/* Writing one sector: da_window_ready() says whether the Gotek's last status
++ * already shows this window. Call da_write_begin() just before sending, then
++ * da_write_readback() to wait until the Gotek has counted the write and to
++ * read the window again. NULL if that did not happen. */
++int  da_window_ready(uint32_t base);
++void da_write_begin(uint32_t base);
++const uint8_t *da_write_readback(uint32_t base);
+ 
+-/* Outils MFM/CRC exposés pour les tests. */
+ uint16_t crc16_ccitt(const uint8_t *p, unsigned n, uint16_t crc);
+-uint8_t  mfm_decode(uint16_t w);
+ 
+ #endif

@@ -1,0 +1,214 @@
+--- original_v49/src/fat.c
++++ src/fat.c
+@@ -1,7 +1,7 @@
+ /*
+- * fat.c : parcours du répertoire racine (FAT12/FAT16/FAT32, MBR ou
+- * "superfloppy"), avec noms longs (VFAT). FlashFloppy ne gère pas exFAT.
+- * Les secteurs sont lus 8 par 8 via le protocole Direct Access.
++ * fat.c: walks directories (FAT12/FAT16/FAT32, with an MBR or "superfloppy"),
++ * with long names (VFAT). FlashFloppy does not support exFAT.
++ * Sectors are read 8 at a time through the Direct Access protocol.
+  */
+ #include "fat.h"
+ #include "da.h"
+@@ -140,7 +140,7 @@
+     return n;
+ }
+ 
+-/* Paramètres du volume */
++/* Volume parameters */
+ static int      fat_type;      /* 12, 16, 32 */
+ static uint32_t fat_start, root_start, root_secs, data_start, root_clus;
+ static unsigned spc_shift, spc;
+@@ -155,7 +155,7 @@
+         if (!s)
+             return 0xFFFFFFFF;
+         return le32(s + (off & 511)) & 0x0FFFFFFF;
+-    } else { /* FAT16 (la racine FAT12/16 n'est jamais chaînée) */
++    } else { /* FAT16 (the FAT12/16 root is never chained) */
+         off = cl << 1;
+         s = FATSEC(fat_start + (off >> 9));
+         if (!s)
+@@ -164,15 +164,15 @@
+     }
+ }
+ 
+-/* État noms longs */
+-static int     lfn_expect;    /* prochain ordinal attendu (0 = complet) */
++/* Long name state */
++static int     lfn_expect;    /* next expected ordinal (0 = complete) */
+ static uint8_t lfn_chk;
+ static int     lfn_valid;
+ 
+ static const uint8_t lfn_off[13] __attribute__((aligned(4))) = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24,
+                                      28, 30 };
+ 
+-/* 0 = continuer, 1 = fin du répertoire */
++/* 0 = continue, 1 = end of directory */
+ static int do_sector(const uint8_t *s, fat_cb cb)
+ {
+     unsigned e;
+@@ -190,7 +190,8 @@
+                 lfn_valid = (ord >= 1 && ord <= 19);
+                 lfn_expect = (int)ord;
+                 lfn_chk = s[13];
+-                mem_set(lfn, 0, sizeof(lfn));
++                if (lfn_valid)          /* the end, if the last part is full */
++                    lfn[ord * 13 < 255 ? ord * 13 : 255] = 0;
+             }
+             if (!lfn_valid || (int)ord != lfn_expect || s[13] != lfn_chk) {
+                 lfn_valid = 0;
+@@ -198,17 +199,16 @@
+             }
+             pos = (ord - 1) * 13;
+             for (k = 0; k < 13 && pos + k < 255; k++) {
+-                uint16_t c = le16(s + lfn_off[k]);
+-                if (c == 0x0000 || c == 0xFFFF)
+-                    c = 0;
+-                else if (c > 0xFF)
+-                    c = '?';
++                const uint8_t *u = s + lfn_off[k];
++                uint8_t c = u[0];
++                if (u[1])
++                    c = (c == 0xFF && u[1] == 0xFF) ? 0 : '?';
+                 lfn[pos + k] = (char)c;
+             }
+             lfn_expect--;
+             continue;
+         }
+-        if (attr & 0x08) { /* étiquette de volume */
++        if (attr & 0x08) { /* volume label */
+             lfn_valid = 0;
+             continue;
+         }
+@@ -251,6 +251,8 @@
+     return r;
+ }
+ 
++static int mount_only;        /* only read the volume parameters */
++
+ int fat_scan_root(fat_cb cb)
+ {
+     const uint8_t *s;
+@@ -285,7 +287,7 @@
+         if (!found)
+             return FAT_ERR_NOFS;
+     }
+-    /* s pointe sur le secteur de boot du volume */
++    /* s points to the volume's boot sector */
+     spc = s[13];
+     spc_shift = log2u(spc);
+     rsvd = le16(s + 14);
+@@ -305,6 +307,8 @@
+     fat_type = (clusters < 4085) ? 12 : (clusters < 65525) ? 16 : 32;
+     if (fat_type == 32 && (root_secs != 0 || le16(s + 22) != 0))
+         return FAT_ERR_NOFS;
++    if (mount_only)
++        return FAT_OK;
+ 
+     if (fat_type != 32) {
+         for (i = 0; i < root_secs; i++) {
+@@ -412,33 +416,80 @@
+ }
+ 
+ /* On-demand scan: no queue, no recursion, no child directory reads. */
++static int in_chain(uint32_t cl)
++{
++    return cl >= 2 && cl < (fat_type == 32 ? 0x0FFFFFF8u : 0xFFF8u);
++}
++
++/* Lists a cluster chain. Reads one block ahead: see da_prefetch(). */
++static int scan_chain(uint32_t cl)
++{
++    unsigned guard = 0, i;
++    int r = FAT_OK;
++    lfn_valid = 0;
++    while (in_chain(cl)) {
++        uint32_t lba = data_start + ((cl - 2) << spc_shift);
++        uint32_t end = lba + spc, next = 0;
++        if (guard++ >= 4096)
++            return FAT_ERR_LIMIT;
++        for (i = 0; i < spc; i++, lba++) {
++            const uint8_t *sec = DIRSEC(lba);
++            if (!sec)
++                return FAT_ERR_IO;
++            /* A new block, and the directory goes on after it */
++            if ((i == 0 || !(lba & (BLK_SECS - 1))) && dirblk[BLK_BYTES - 32]) {
++                uint32_t want = dir_tag + BLK_SECS;
++                if (want >= end) {
++                    next = next_cluster(cl);
++                    want = in_chain(next)
++                        ? (data_start + ((next - 2) << spc_shift))
++                          & ~(uint32_t)(BLK_SECS - 1)
++                        : dir_tag;
++                }
++                if (want != dir_tag)
++                    da_prefetch(want);
++            }
++            if (do_sector(sec, NULL))
++                goto out;
++        }
++        cl = next ? next : next_cluster(cl);
++        if (cl == 0xFFFFFFFFu) {
++            r = FAT_ERR_IO;
++            break;
++        }
++    }
++out:
++    da_prefetch_cancel();
++    return r;
++}
++
+ int fat_scan_directory(uint32_t directory_cluster, fat_meta_cb cb)
+ {
+     int r;
+-    uint32_t cl;
+-    unsigned guard=0, i;
+-    const uint8_t *sec;
+-    if (directory_cluster == 0) return fat_scan_root_meta(cb);
+-    /* Re-read root to initialize volume metadata, but do not enumerate
+-     * descendants or emit root entries. */
+-    r=fat_scan_root_meta(NULL);
+-    if (r != FAT_OK) return r;
+-    if (fat_type == 12 || directory_cluster < 2) return FAT_ERR_NOFS;
+-    cl=directory_cluster;
+-    lfn_valid=0;
+-    meta_callback=cb;
+-    while (cl>=2 && cl<(fat_type==32 ? 0x0FFFFFF8u : 0xFFF8u)
+-           && guard++<4096) {
+-        for (i=0;i<spc;i++) {
+-            sec=DIRSEC(data_start+((cl-2)<<spc_shift)+i);
+-            if (!sec) { meta_callback=NULL; return FAT_ERR_IO; }
+-            if (do_sector(sec,NULL)) { meta_callback=NULL; return FAT_OK; }
++    unsigned i;
++    /* Read the volume parameters again, but not the root folder. */
++    mount_only = 1;
++    r = fat_scan_root(NULL);
++    mount_only = 0;
++    if (r != FAT_OK)
++        return r;
++    if (directory_cluster == 0 && fat_type == 32)
++        directory_cluster = root_clus;
++    if (directory_cluster && (fat_type == 12 || directory_cluster < 2))
++        return FAT_ERR_NOFS;
++    meta_callback = cb;
++    if (directory_cluster)
++        r = scan_chain(directory_cluster);
++    else
++        for (i = 0; i < root_secs; i++) {
++            const uint8_t *sec = DIRSEC(root_start + i);
++            if (!sec)
++                r = FAT_ERR_IO;
++            if (!sec || do_sector(sec, NULL))
++                break;
+         }
+-        cl=next_cluster(cl);
+-        if (cl==0xFFFFFFFFu) { meta_callback=NULL; return FAT_ERR_IO; }
+-    }
+-    meta_callback=NULL;
+-    return guard>=4096 ? FAT_ERR_LIMIT : FAT_OK;
++    meta_callback = NULL;
++    return r;
+ }
+ 
+ /* Resolve a file-relative sector through the FAT cluster chain. This does

@@ -1,0 +1,27 @@
+--- original_v49/src/fat.h
++++ src/fat.h
+@@ -1,5 +1,5 @@
+ /*
+- * fat.h : lecture du répertoire racine d'une clé FAT12/16/32 via Direct Access.
++ * fat.h: reads the directories of a FAT12/16/32 USB stick through Direct Access.
+  */
+ #ifndef FAT_H
+ #define FAT_H
+@@ -7,13 +7,13 @@
+ #include "common.h"
+ 
+ #define FAT_OK        0
+-#define FAT_ERR_IO   -1     /* lecture DA impossible */
+-#define FAT_ERR_NOFS -2     /* pas de volume FAT reconnu */
++#define FAT_ERR_IO   -1     /* Direct Access read failed */
++#define FAT_ERR_NOFS -2     /* no FAT volume recognised */
+ 
+ #define FAT_ATTR_DIR  0x10
+ 
+-/* Appelée pour chaque fichier/dossier du répertoire racine.
+- * name : nom long (ou 8.3) converti en Latin-1, terminé par 0. */
++/* Called for each file/folder of the root directory.
++ * name: long name (or 8.3) converted to Latin-1, ending with 0. */
+ typedef void (*fat_cb)(const char *name, uint32_t size, uint8_t attr);
+ 
+ /* Extended read-only callback includes the first FAT cluster of each entry.

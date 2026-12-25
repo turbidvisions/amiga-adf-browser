@@ -1,0 +1,29 @@
+BASELINE RESET: v49 optimized browser is the foundation.
+
+KEEP from original uploads:
+- main 9.c: entries/order, cache_lookup/cache_save/cache_restore,
+  add_entry/sort_entries, scan, draw_frame/draw_list/update_selection,
+  path_enter/path_parent, and the existing keyboard/joystick event loop.
+- ui 1.c, ui 1.h, font 1.c: original custom display.
+- common 1.h, hw 1.h, hw_amiga 1.c, libc 1.c: original runtime, subject to
+  replacing only hardware paths that conflict with upstream selector.
+
+REPLACE, rather than rewrite the browser:
+- scan() / fat_scan_directory() call boundary: adapt to upstream fl_opendir,
+  fl_readdir, fl_closedir. Preserve add_entry, sorting, caching, selection.
+- launch() and f10_preview() boundary: use original selector's slot 1
+  metadata update and ui_savereboot(ctx,1). No direct-access writes.
+- Retain original UI layout; do not transplant a replacement renderer.
+
+REFERENCE ONLY (do not link into final):
+- da 4.c/h, fat 4.c/h, hxc_cfg.*, hxc_guard.*, hxc_slot.* for legacy
+  Direct Access and configuration-writing experiments.
+- ff_browser_stage2 through stage14 replacement browser modules.
+
+NEXT ENGINEERING TASK:
+Make a minimal diff against main 9.c at the two call boundaries. The
+upstream FAT functions are path-based, so preserve the original path stack.
+Verify name, cluster and size metadata against the original selector before
+slot-1 write. Build and test only on disposable media.
+
+STATUS: ORIGINAL FILES UNMODIFIED; no bootable artifact yet.

@@ -1,0 +1,28 @@
+--- original_v49/src/common.h
++++ src/common.h
+@@ -1,6 +1,5 @@
+ /*
+- * GotekMenu - menu de lancement pour Amiga 1000 + Gotek FlashFloppy (indexed mode)
+- * common.h : types et utilitaires partagés (code portable Amiga / PC de test)
++ * common.h: shared types and helpers for the Amiga ADF browser
+  */
+ #ifndef COMMON_H
+ #define COMMON_H
+@@ -8,7 +7,7 @@
+ #include <stdint.h>
+ #include <stddef.h>
+ 
+-/* Lecture little-endian depuis un tampon d'octets (indépendant du CPU). */
++/* Little-endian reads from a byte buffer (independent of the CPU). */
+ static inline uint16_t le16(const uint8_t *p)
+ {
+     return (uint16_t)(p[0] | (p[1] << 8));
+@@ -23,7 +22,7 @@
+ void *mem_cpy(void *d, const void *s, size_t n);
+ int str_len(const char *s);
+ 
+-/* Préfixe des images en indexed mode (indexed-prefix de FF.CFG). */
++/* Image prefix in indexed mode (indexed-prefix in FF.CFG). */
+ #define INDEX_PREFIX "DSKA"
+ 
+ #endif

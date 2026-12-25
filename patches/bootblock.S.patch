@@ -1,0 +1,21 @@
+--- original_v49/boot/bootblock.S
++++ boot/bootblock.S
+@@ -1,13 +1,13 @@
+ /*
+- * bootblock.S : bloc de démarrage (1024 octets). Appelé par le Kickstart
+- * avec a1 = IOStdReq trackdisk (DF0:) et a6 = ExecBase.
+- * Charge le programme (secteurs 2..) en Chip RAM et saute dessus.
+- * PROG_LEN et ALLOC_LEN sont fournis par tools/build.py (--defsym).
++ * bootblock.S: boot block (1024 bytes). Called by Kickstart with
++ * a1 = trackdisk IOStdReq (DF0:) and a6 = ExecBase.
++ * Loads the program (sectors 2..) into Chip RAM and jumps to it.
++ * PROG_LEN and ALLOC_LEN are supplied by tools/build.py (--defsym).
+  */
+         .text
+         .ascii  "DOS"
+         .byte   0
+-        .long   0               /* somme de contrôle (calculée au build) */
++        .long   0               /* checksum (computed by the build) */
+         .long   880
+ start:
+         movem.l %d2-%d7/%a2-%a6,-(%sp)

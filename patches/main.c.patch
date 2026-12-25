@@ -1,0 +1,1241 @@
+--- original_v49/src/main.c
++++ src/main.c
+@@ -1,35 +1,76 @@
+ /*
+- * main.c : GotekMenu — menu de lancement pour Amiga 1000 + Gotek FlashFloppy.
++ * main.c: Amiga ADF Browser v1.5, for a Gotek running FlashFloppy.
+  *
+- * Fonctionnement :
+- *  1. lit le répertoire racine de la clé USB via le mode Direct Access ;
+- *  2. affiche les images DSKAnnnn*.adf (mode indexé) ;
+- *  3. au choix, envoie CMD_SELECT_IMAGE au Gotek, ramène la tête au
+- *     cylindre 0 (le Gotek monte la nouvelle image) puis redémarre l'Amiga
+- *     à chaud : le Kickstart reste en mémoire (WCS) et le disque démarre.
++ * How it works:
++ *  1. reads the folders of the USB stick through Direct Access mode;
++ *  2. lists the subfolders and ADF images of the current folder;
++ *  3. F1 marks up to five images, numbered in the order they were chosen;
++ *  4. on F10 or FIRE, puts the marked images in slots 1 to 5 of HXCSDFE.CFG
++ *     (or, with none marked, the highlighted one in slot 1) with
++ *     FlashFloppy's original code (ff_bridge.c), returns the head to
++ *     cylinder 0 (the Gotek mounts slot 1), then warm-reboots the Amiga:
++ *     Kickstart stays in memory (WCS) and the disk starts.
++ *
++ * Based on Gotek Menu for Amiga 1000 by OlivierS. (MIT licence). Everyone's
++ * work is listed in credits() below and in LICENSES/.
+  */
+ #include "common.h"
+ #include "hw.h"
+ #include "da.h"
+ #include "fat.h"
+-#include "hxc_guard.h"
++#include "ff_bridge.h"
+ #include "ui.h"
+ 
+-#define MAX_ENTRIES 400
+ #define NAME_MAX    66
+ 
+ struct entry {
+-    uint16_t slot;
+     uint32_t cluster;
+     uint32_t file_size;
++    uint32_t key;                 /* start of the name, see sort_key() */
++    uint32_t name;                /* offset of the name, see name_of() */
++    uint16_t slot;
+     uint8_t is_dir;
+-    char raw_name[NAME_MAX + 1];
+-    char     name[NAME_MAX + 1] __attribute__((aligned(4)));
++    uint8_t disk;                 /* see hidden_disk_number() */
+ };
+ 
+-static struct entry entries[MAX_ENTRIES];
+-static uint16_t     order[MAX_ENTRIES];
+-static unsigned     n_entries;
++/*
++ * Folder listings live in one block: the largest one the Amiga has free at
++ * start. Names take only their real length, so the number of items per folder
++ * depends on memory alone. Listings that were read stay there, one after
++ * another, until their space is needed. Each one holds:
++ *   names | records (item 0 is the last one) | order
++ * While a folder is read, its records grow down from the end of the block.
++ */
++#define MAX_LISTINGS 8
++struct listing {
++    uint32_t cluster;
++    uint32_t age;                 /* 0: not in use */
++    uint32_t size;                /* bytes, a multiple of 4 */
++    char *names;
++    struct entry *rec_end;
++    unsigned count, skipped;
++};
++static struct listing listings[MAX_LISTINGS];
++static char         *pool, *pool_end;
++static uint32_t      pool_used;
++
++/* The folder on screen, or the one being read */
++static char         *names;
++static uint32_t      names_len;
++static struct entry *rec_end;
++static uint16_t     *order;
++static unsigned      n_entries;
++static unsigned      n_skipped;   /* left out because the memory was full */
++
++static struct entry *item(unsigned i)
++{
++    return rec_end - 1 - i;
++}
++static const char *name_of(const struct entry *e)
++{
++    return names + e->name;
++}
++
+ static uint8_t      slot_seen[1000 / 8 + 1];
+ static uint16_t     own_slot;
+ static struct da_status dast;
+@@ -41,7 +82,7 @@
+ static char folder_path[PATH_MAX_V26];
+ static unsigned path_lengths[DIR_DEPTH];
+ static unsigned folder_path_len;
+-/* Full path is reconstructed from folder_path and raw_name on selection. */
++/* Full path is reconstructed from folder_path and name on selection. */
+ static int path_enter(const char *name)
+ {
+     unsigned i=0;
+@@ -60,63 +101,112 @@
+ }
+ 
+ static uint8_t      bitplane[UI_BPL_BYTES];
+-/* Two-slot directory listing cache. LRU, bounded by MAX_ENTRIES. */
+-#define CACHE_SLOTS 2
+-struct folder_cache {
+-    uint32_t cluster;
+-    uint32_t age;
+-    unsigned count;
+-    uint8_t valid;
+-    struct entry items[MAX_ENTRIES];
+-    uint16_t sorted[MAX_ENTRIES];
+-};
+-static struct folder_cache folder_cache[CACHE_SLOTS];
+-static uint32_t cache_clock;
+-static unsigned last_cache_hit, last_reads, last_retries, last_blocks;
+-static unsigned cache_hits, cache_misses;
++static uint32_t listing_clock;
+ static int force_refresh;
+-static void cache_restore(unsigned i)
++
++static void move_down(void *to, const void *from, const void *end)
+ {
+-    unsigned j;
+-    n_entries=folder_cache[i].count;
+-    for(j=0;j<n_entries;j++) {
+-        entries[j]=folder_cache[i].items[j];
+-        order[j]=folder_cache[i].sorted[j];
++    uint32_t *d = to;
++    const uint32_t *s = from;
++    while (s < (const uint32_t *)end)
++        *d++ = *s++;
++}
++
++/* Removes a listing and closes the gap. */
++static void drop_listing(struct listing *l)
++{
++    struct listing *o;
++    char *at = l->names;
++    uint32_t size = l->size;
++    move_down(at, at + size, names + ((names_len + 3) & ~(uint32_t)3));
++    for (o = listings; o < listings + MAX_LISTINGS; o++)
++        if (o->age && o->names > at) {
++            o->names -= size;
++            o->rec_end = (struct entry *)((char *)o->rec_end - size);
++        }
++    l->age = 0;
++    names -= size;
++    pool_used -= size;
++}
++
++/* Starts an empty listing after the ones that are kept. */
++static void listing_start(void)
++{
++    struct listing *l, *old = listings;
++    names = pool + pool_used;
++    names_len = 0;
++    for (l = listings; l < listings + MAX_LISTINGS; l++) {
++        if (l->age && force_refresh)
++            drop_listing(l);          /* the stick may have been changed */
++        if (l->age < old->age)
++            old = l;
++    }
++    if (old->age)
++        drop_listing(old);
++    force_refresh = 0;
++    rec_end = (struct entry *)pool_end;
++    n_entries = n_skipped = 0;
++}
++
++/* Makes room for one more item, and for sorting. The largest kept listing goes
++ * first, so the small parent folders stay. 0 if the memory is full. */
++static int listing_room(void)
++{
++    while (n_entries >= 0xFFFF
++           || names + names_len + NAME_MAX + 5 + ((n_entries + 1) << 2)
++              > (char *)item(n_entries)) {
++        struct listing *l, *big = 0;
++        for (l = listings; l < listings + MAX_LISTINGS; l++)
++            if (l->age && (!big || l->size > big->size))
++                big = l;
++        if (!big || n_entries >= 0xFFFF)
++            return 0;
++        drop_listing(big);
+     }
+-    folder_cache[i].age=++cache_clock;
++    return 1;
+ }
+-static int cache_lookup(uint32_t cluster)
++
++static void sort_entries(void);
++
++/* Everything was read: closes the gap before the records, sorts and keeps. */
++static void listing_finish(void)
+ {
+-    unsigned i;
+-    for(i=0;i<CACHE_SLOTS;i++)
+-        if(folder_cache[i].valid && folder_cache[i].cluster==cluster) {
+-            cache_restore(i);
++    struct listing *l = listings;
++    char *to = names + ((names_len + 3) & ~(uint32_t)3);
++    move_down(to, rec_end - n_entries, rec_end);
++    rec_end = (struct entry *)to + n_entries;
++    order = (uint16_t *)rec_end;
++    sort_entries();
++    while (l->age)
++        l++;
++    l->cluster = current_directory;
++    l->age = ++listing_clock;
++    l->names = names;
++    l->rec_end = rec_end;
++    l->count = n_entries;
++    l->skipped = n_skipped;
++    l->size = (uint32_t)((char *)(order + ((n_entries + 1) & ~1u)) - names);
++    pool_used += l->size;
++}
++
++/* Shows a listing that was kept. */
++static int listing_lookup(uint32_t cluster)
++{
++    struct listing *l;
++    for (l = listings; l < listings + MAX_LISTINGS; l++)
++        if (l->age && l->cluster == cluster) {
++            l->age = ++listing_clock;
++            names = l->names;
++            rec_end = l->rec_end;
++            order = (uint16_t *)rec_end;
++            n_entries = l->count;
++            n_skipped = l->skipped;
+             return 1;
+         }
+     return 0;
+ }
+-static void cache_save(uint32_t cluster)
+-{
+-    unsigned i, target=0, j;
+-    for(i=0;i<CACHE_SLOTS;i++) {
+-        if(folder_cache[i].valid && folder_cache[i].cluster==cluster) {
+-            target=i; break;
+-        }
+-        if(!folder_cache[i].valid || folder_cache[i].age<folder_cache[target].age)
+-            target=i;
+-    }
+-    folder_cache[target].cluster=cluster;
+-    folder_cache[target].count=n_entries;
+-    folder_cache[target].valid=1;
+-    folder_cache[target].age=++cache_clock;
+-    for(j=0;j<n_entries;j++) {
+-        folder_cache[target].items[j]=entries[j];
+-        folder_cache[target].sorted[j]=order[j];
+-    }
+-}
+ 
+-
+-/* Couleurs */
++/* Colours */
+ #define C_BG      0x113
+ #define C_TEXT    0xBBC
+ #define C_HEAD_BG 0x25A
+@@ -128,8 +218,10 @@
+ #define C_DIM     0x68A
+ #define C_LINE    0x46A
+ #define C_ERR     0xF66
++#define C_SUB_FG  0xACF
++#define C_WARN    0xFF0
+ 
+-/* Mise en page */
++/* Layout */
+ #define ROW_TITLE   0
+ #define ROW_SUB     1
+ #define ROW_SEP1    2
+@@ -140,7 +232,7 @@
+ #define ROW_STATUS  24
+ 
+ /* ------------------------------------------------------------------ */
+-/* petites aides texte                                                   */
++/* Small text helpers                                                    */
+ 
+ static char *put_str(char *d, const char *s)
+ {
+@@ -156,7 +248,7 @@
+     int n = 0;
+     do {
+         unsigned q = 0, r = v;
+-        while (r >= 10) { /* division par 10 sans libgcc */
++        while (r >= 10) { /* division by 10 without libgcc */
+             r -= 10;
+             q++;
+         }
+@@ -177,7 +269,7 @@
+ }
+ 
+ /* ------------------------------------------------------------------ */
+-/* Catalogue                                                             */
++/* File list                                                             */
+ 
+ static int ext_is_image(const char *ext, uint32_t size)
+ {
+@@ -196,7 +288,7 @@
+         for (i = 0; x[i] && x[i] == e[i]; i++)
+             ;
+         if (!x[i] && !e[i]) {
+-            if (j == 0) { /* .adf : multiple de 11*2*512 (comme FlashFloppy) */
++            if (j == 0) { /* .adf: multiple of 11*2*512 (like FlashFloppy) */
+                 uint32_t t = size;
+                 while (t >= 11264u * 16)
+                     t -= 11264u * 16;
+@@ -210,28 +302,91 @@
+     return 0;
+ }
+ 
+-/* Browse ordinary ADF names. Indexed entries retain a launchable slot.
+- * Arbitrary names are display-only: Direct Access SELECT_IMAGE takes a slot,
+- * not a filename. Never issue an invalid slot command. */
++static uint8_t fold[256];         /* lower(), as a table */
++
++static int is_digit(char c)
++{
++    return c >= '0' && c <= '9';
++}
++
++/* The first four characters as one number, in lower case, to decide most
++ * comparisons at once. It stops at a digit, as numbers compare as a whole. */
++static uint32_t sort_key(const char *s)
++{
++    uint32_t k = 0;
++    int i, stop = 0;
++    for (i = 0; i < 4; i++) {
++        k <<= 8;
++        if (stop || !*s)
++            stop = 1;
++        else if (is_digit(*s)) {
++            k |= '0';
++            stop = 1;
++        } else
++            k |= fold[(uint8_t)*s++];
++    }
++    return k;
++}
++
++/* Counts on the screen while a folder is read. */
++static void show_progress(void)
++{
++    char b[24] __attribute__((aligned(4)));
++    unsigned n = n_entries + n_skipped;
++    if (n & 63)
++        return;
++    put_str(put_uint(b, n, 1), " items");
++    ui_clear_row(13);
++    ui_center(13, b);
++}
++
++/* For names too long for the list: the number after the last "disk" (or
++ * "disc"), else 0. Keeps the disks of such a set in order. */
++static uint8_t hidden_disk_number(const char *s)
++{
++    unsigned n = 0;
++    if (str_len(s) <= NAME_MAX)
++        return 0;
++    for (; *s; s++) {
++        const char *q = s + 4;
++        if (fold[(uint8_t)s[0]] != 'd' || fold[(uint8_t)s[1]] != 'i'
++            || fold[(uint8_t)s[2]] != 's'
++            || (fold[(uint8_t)s[3]] != 'k' && fold[(uint8_t)s[3]] != 'c'))
++            continue;
++        while (*q == ' ' || *q == '_')
++            q++;
++        for (n = 0; is_digit(*q) && n < 25; q++)
++            n = n * 10 + (unsigned)(*q - '0');
++    }
++    return (uint8_t)n;
++}
++
++/* Adds one directory entry: folders and ADFs only. Indexed names (DSKAnnnn)
++ * show their number; the number has no effect on the launch. */
+ static void add_entry(const char *fname, uint32_t size, uint8_t attr, uint32_t cluster)
+ {
+     const char *q, *ext = 0;
+     struct entry *e;
++    char *nm;
+     unsigned idx = 0, i, n = 0;
+     int indexed = 1;
+-    if (n_entries >= MAX_ENTRIES) return;
+     if (attr & FAT_ATTR_DIR) {
+         if ((fname[0]=='.' && (fname[1]==0 ||
+              (fname[1]=='.' && fname[2]==0))) || cluster<2) return;
+-        e=&entries[n_entries++];
++        if (!listing_room()) { n_skipped++; return; }
++        e=item(n_entries++);
++        nm=names+names_len;
++        e->name=names_len;
+         e->slot=0xFFFF;
+         e->cluster=cluster;
+         e->file_size=0;
+         e->is_dir=1;
+-        for(i=0;fname[i] && i<NAME_MAX;i++) e->raw_name[i]=fname[i];
+-        e->raw_name[i]=0;
+-        for (i=0;fname[i] && i<NAME_MAX;i++) e->name[i]=fname[i];
+-        e->name[i]=0;
++        e->disk=0;
++        for (i=0;fname[i] && i<NAME_MAX;i++) nm[i]=fname[i];
++        nm[i]=0;
++        names_len+=i+1;
++        e->key=sort_key(nm);
++        show_progress();
+         return;
+     }
+     if (size == 0) return;
+@@ -241,6 +396,7 @@
+     if (lower((unsigned char)ext[1]) != 'a' ||
+         lower((unsigned char)ext[2]) != 'd' ||
+         lower((unsigned char)ext[3]) != 'f' || ext[4]) return;
++    if (!listing_room()) { n_skipped++; show_progress(); return; }
+     for (i = 0; i < 4; i++)
+         if (!fname[i] || lower((unsigned char)fname[i]) != lower((unsigned char)INDEX_PREFIX[i]))
+             indexed = 0;
+@@ -253,40 +409,104 @@
+         if (indexed && (slot_seen[idx >> 3] & (1 << (idx & 7)))) indexed = 0;
+     }
+     if (indexed) slot_seen[idx >> 3] |= (uint8_t)(1 << (idx & 7));
+-    e = &entries[n_entries++];
++    e = item(n_entries++);
++    nm = names + names_len;
++    e->name = names_len;
+     e->slot = indexed ? (uint16_t)idx : 0xFFFF;
+     e->cluster=cluster;
+     e->file_size=size;
+     e->is_dir=0;
+-    for(i=0;fname[i] && i<NAME_MAX;i++) e->raw_name[i]=fname[i];
+-    e->raw_name[i]=0;
++    e->disk=hidden_disk_number(fname);
+     q = indexed ? fname + 8 : fname;
+     while (*q == '_' || *q == '-' || *q == ' ' || *q == '.') q++;
+     while (q < ext && n < NAME_MAX) {
+         char c = *q++;
+-        e->name[n++] = (c == '_') ? ' ' : c;
++        nm[n++] = (c == '_') ? ' ' : c;
++    }
++    while (n && nm[n-1] == ' ') n--;
++    nm[n] = 0;
++    if (!n) n = (unsigned)(put_str(nm, "(unnamed)") - nm);
++    names_len += n + 1;
++    e->key = sort_key(nm);
++    show_progress();
++}
++/* Order by name: capitals do not matter, and numbers count as numbers, so
++ * "Disk 2" comes before "Disk 10". */
++static int compare_names(const char *a, const char *b)
++{
++    for (;;) {
++        char c = *a, d = *b;
++        if (is_digit(c) && is_digit(d)) {
++            int diff = 0;
++            while (*a == '0') a++;
++            while (*b == '0') b++;
++            while (is_digit(*a) && is_digit(*b)) {
++                if (!diff)
++                    diff = *a - *b;
++                a++;
++                b++;
++            }
++            if (is_digit(*a)) return 1;
++            if (is_digit(*b)) return -1;
++            if (diff) return diff;
++            continue;
++        }
++        if (c != d) {
++            int diff = (int)fold[(uint8_t)c] - (int)fold[(uint8_t)d];
++            if (diff) return diff;
++        }
++        if (!c)
++            return 0;
++        a++;
++        b++;
+     }
+-    while (n && e->name[n-1] == ' ') n--;
+-    e->name[n] = 0;
+-    if (!n) put_str(e->name, "(unnamed)");
+ }
++
++/* Folders first, then numbered images (DSKAnnnn), then the rest by name. */
++static int compare_entries(const struct entry *a, const struct entry *b)
++{
++    int r;
++    if (a->is_dir != b->is_dir)
++        return a->is_dir ? -1 : 1;
++    if (a->slot != b->slot)
++        return a->slot < b->slot ? -1 : 1;
++    if (a->key != b->key)
++        return a->key < b->key ? -1 : 1;
++    r = compare_names(name_of(a), name_of(b));
++    return r ? r : (int)a->disk - (int)b->disk;
++}
++
++/* Merge sort: about 35000 comparisons for 3200 entries, where a simple
++ * insertion sort could need 5 million. Equal entries keep their order. */
+ static void sort_entries(void)
+ {
+-    unsigned i, j;
++    uint16_t *tmp = order + n_entries;   /* listing_room() left space */
++    unsigned i, w;
+     for (i = 0; i < n_entries; i++)
+         order[i] = (uint16_t)i;
+-    for (i = 1; i < n_entries; i++) {
+-        uint16_t v = order[i];
+-        for (j = i; j > 0 && (entries[order[j - 1]].is_dir < entries[v].is_dir ||
+-               (entries[order[j - 1]].is_dir == entries[v].is_dir &&
+-                entries[order[j - 1]].slot > entries[v].slot)); j--)
+-            order[j] = order[j - 1];
+-        order[j] = v;
++    for (w = 1; w < n_entries; w <<= 1) {
++        unsigned lo;
++        for (lo = 0; lo + w < n_entries; lo += w << 1) {
++            unsigned mid = lo + w, hi = mid + w, a, b, k = lo;
++            if (hi > n_entries)
++                hi = n_entries;
++            if (compare_entries(item(order[mid - 1]), item(order[mid])) <= 0)
++                continue;                   /* already in order */
++            for (i = lo; i < mid; i++)
++                tmp[i] = order[i];
++            a = lo;
++            b = mid;
++            while (a < mid && b < hi)
++                order[k++] = compare_entries(item(tmp[a]), item(order[b])) <= 0
++                             ? tmp[a++] : order[b++];
++            while (a < mid)
++                order[k++] = tmp[a++];
++        }
+     }
+ }
+ 
+ /* ------------------------------------------------------------------ */
+-/* Écran                                                                 */
++/* Screen                                                                */
+ 
+ static void show(void)
+ {
+@@ -300,9 +520,9 @@
+         ui_row_colors(r, C_BG, C_TEXT);
+     ui_clear_rows(0, UI_ROWS - 1);
+     ui_row_colors(ROW_TITLE, C_HEAD_BG, C_HEAD_FG);
+-    ui_row_colors(ROW_SUB, C_HEAD_BG, 0xACF);
+-    ui_print(2, ROW_TITLE, "\x82  AMIGA ADF BROWSER v49");
+-    ui_print(UI_COLS - 31, ROW_TITLE, "On-demand browsing prototype");
++    ui_row_colors(ROW_SUB, C_HEAD_BG, C_SUB_FG);
++    ui_print(2, ROW_TITLE, "\x82  Amiga ADF Browser v1.5 / Brought to you in 2026 by "
++                           "-=< TurbidVisions >=-");
+     ui_row_colors(ROW_SEP1, C_BG, C_LINE);
+     ui_hline(ROW_SEP1, 3);
+     ui_row_colors(ROW_SEP2, C_BG, C_LINE);
+@@ -329,7 +549,7 @@
+     ui_print(2, ROW_SUB, s);
+ }
+ 
+-/* Message centré dans la zone de liste (2 lignes). */
++/* Message centred in the list area (2 lines). */
+ static void message(const char *l1, const char *l2, uint16_t color)
+ {
+     int r;
+@@ -353,10 +573,56 @@
+ }
+ 
+ /* ------------------------------------------------------------------ */
+-/* Liste                                                                 */
++/* List                                                                  */
+ 
+ static unsigned sel, top;
+ 
++/* Images marked with F1, in slot order. They stay marked in other folders. */
++struct mark {
++    struct ff_disk disk;
++    char name[NAME_MAX + 1] __attribute__((aligned(4)));
++};
++static struct mark marks[FF_MAX_DISKS];
++static unsigned    n_marks;
++
++/* The slot an entry is marked for (1 to 5), or 0. */
++static unsigned mark_of(const struct entry *e)
++{
++    unsigned i;
++    if (!e->is_dir)
++        for (i = 0; i < n_marks; i++)
++            if (marks[i].disk.cluster == e->cluster)
++                return i + 1;
++    return 0;
++}
++
++static void set_mark(struct mark *m, const struct entry *e)
++{
++    m->disk.dir_cluster = current_directory;
++    m->disk.cluster = e->cluster;
++    m->disk.size = e->file_size;
++    put_str(m->name, name_of(e));
++}
++
++/* F1: marks an image, or removes its mark and closes the gap. Returns a
++ * message if it could not. */
++static const char *toggle_mark(const struct entry *e)
++{
++    unsigned n = mark_of(e);
++    if (e->is_dir)
++        return "F1 marks disks, not folders.";
++    if (n) {
++        for (; n < n_marks; n++)
++            marks[n - 1] = marks[n];
++        n_marks--;
++    } else if (n_marks == FF_MAX_DISKS) {
++        return "5 disks are already marked. F1 on a marked disk removes it.";
++    } else {
++        set_mark(&marks[n_marks++], e);
++    }
++    return 0;
++}
++
+ static void draw_list(void)
+ {
+     unsigned i;
+@@ -367,12 +633,14 @@
+         ui_clear_row(row);
+         ui_row_colors(row, C_BG, C_TEXT);
+         if (k < n_entries) {
+-            const struct entry *e = &entries[order[k]];
++            const struct entry *e = item(order[k]);
+             if (e->is_dir) put_str(buf, "DIR");
+             else if (e->slot == 0xFFFF) put_str(buf, "---");
+               else put_uint(buf, e->slot, 3);
+             ui_print(4, row, buf);
+-            ui_print_n(10, row, e->name, NAME_MAX);
++            if (mark_of(e))
++                ui_mark(8, row, (unsigned char)('0' + mark_of(e)));
++            ui_print_n(10, row, name_of(e), NAME_MAX);
+         }
+     }
+     if (top > 0)
+@@ -381,6 +649,20 @@
+         ui_putc(UI_COLS - 2, ROW_LIST0 + LIST_ROWS - 1, 0x81);
+ }
+ 
++/* PgUp/PgDn: moves the list by one full screen. The bar keeps its place, and
++ * goes to the first or last entry when there is no full screen left. */
++static void page(int down)
++{
++    unsigned last_top = n_entries > LIST_ROWS ? n_entries - LIST_ROWS : 0;
++    if (down) {
++        sel = sel + LIST_ROWS < n_entries ? sel + LIST_ROWS : n_entries - 1;
++        top = top + LIST_ROWS < last_top ? top + LIST_ROWS : last_top;
++    } else {
++        sel = sel > LIST_ROWS ? sel - LIST_ROWS : 0;
++        top = top > LIST_ROWS ? top - LIST_ROWS : 0;
++    }
++}
++
+ static void update_selection(int redraw)
+ {
+     char buf[80], *p;
+@@ -409,378 +691,198 @@
+     p = put_uint(p, sel + 1, 1);
+     p = put_str(p, " / ");
+     p = put_uint(p, n_entries, 1);
+-          if (entries[order[sel]].is_dir) {
+-          p = put_str(p, "   folder: RETURN to open");
+-      } else if (entries[order[sel]].slot == 0xFFFF) {
+-          p = put_str(p, "   browse only - no mount command");
+-      } else {
+-          p = put_str(p, "   launchable slot ");
+-          put_uint(p, entries[order[sel]].slot, 4);
+-      }
+-status_line(buf);
++    if (n_marks) {
++        p = put_str(p, n_marks == 1 ? "   F10: load the marked disk in slot 1"
++                                    : "   F10: load the marked disks in slots 1-");
++        if (n_marks > 1)
++            put_uint(p, n_marks, 1);
++    } else {
++        put_str(p, item(order[sel])->is_dir ? "   folder: RETURN to open"
++                                              : "   F10/FIRE: load in slot 1");
++    }
++    status_line(buf);
+     show();
+ }
+ 
+ /* ------------------------------------------------------------------ */
+-/* Lecture de la clé                                                     */
++/* Reading the USB stick                                                 */
+ 
+-static char *put_hex(char *d, unsigned v, int digits)
++/* The line under the title, with a warning if the folder has too many items. */
++static void show_count(void)
+ {
+-    while (digits--) {
+-        unsigned n = (v >> (digits * 4)) & 15;
+-        *d++ = (char)(n < 10 ? '0' + n : 'A' + n - 10);
++    char buf[80] __attribute__((aligned(4))), *p;
++    p = put_uint(buf, n_entries, 1);
++    if (n_skipped) {
++        p = put_str(p, " of ");
++        p = put_uint(p, n_entries + n_skipped, 1);
++        put_str(p, " entries shown (memory full). Split this folder to see the rest.");
++    } else {
++        put_str(p, n_entries == 1 ? " entry in current folder"
++                                  : " entries in current folder");
+     }
+-    *d = 0;
+-    return d;
+-}
+-
+-static int diag_on;
+-
+-/* Compteurs de diagnostic, affichés en direct pendant la lecture. */
+-static void diag_draw(void)
+-{
+-    char b[80], *p;
+-    int i;
+-    if (!diag_on)
+-        return;
+-    p = put_str(b, "reads ");    p = put_uint(p, da_diag.reads, 1);
+-    p = put_str(p, "  no-sync "); p = put_uint(p, da_diag.nosync, 1);
+-    p = put_str(p, "  sync "); p = put_uint(p, da_diag.last_sync, 1);
+-    p = put_str(p, "  IDAM ");  p = put_uint(p, da_diag.idam, 1);
+-    p = put_str(p, "  CRC- ");  p = put_uint(p, da_diag.crc_err, 1);
+-    p = put_str(p, "  status ");  put_uint(p, da_diag.status_ok, 1);
+-    ui_clear_row(16);
+-    ui_center(16, b);
+-    p = put_str(b, "writes ");     p = put_uint(p, da_diag.writes, 1);
+-    p = put_str(p, "  cmd-ok ");  p = put_uint(p, da_diag.cmd_ok, 1);
+-    p = put_str(p, "  retry "); p = put_uint(p, da_diag.cmd_retry, 1);
+-    p = put_str(p, "  blocks "); p = put_uint(p, da_diag.lba_ok, 1);
+-    p = put_str(p, "  LBA ");   put_hex(p, da_diag.last_lba, 8);
+-    ui_clear_row(17);
+-    ui_center(17, b);
+-    p = b;
+-    for (i = 0; i < 6; i++) {
+-        p = put_hex(p, da_diag.last_w[i], 4);
+-        p = put_str(p, " ");
+-    }
+-    p = put_str(p, "  ");
+-    put_str(p, dast.fw_ver);
+-    ui_clear_row(18);
+-    ui_center(18, b);
+-}
+-
+-static void diag_static(void)
+-{
+-    ui_row_colors(16, C_BG, C_DIM);
+-    ui_row_colors(17, C_BG, C_DIM);
+-    ui_row_colors(18, C_BG, C_DIM);
+-    diag_on = 1;
+-    diag_draw();
+-    diag_on = 0;
+-    show();
++    ui_row_colors(ROW_SUB, C_HEAD_BG, n_skipped ? C_WARN : C_SUB_FG);
++    subtitle(buf);
+ }
+ 
+ static int scan(void)
+ {
+-    char buf[80], *p;
+     int r;
+ 
+     for (;;) {
+-        unsigned before_reads=da_diag.reads;
+-        unsigned before_retries=da_diag.cmd_retry;
+-        unsigned before_blocks=da_diag.lba_ok;
+-        last_cache_hit=0;
+-        if (!force_refresh && cache_lookup(current_directory)) {
+-            last_cache_hit=1;
+-            last_reads=last_retries=last_blocks=0;
+-            cache_hits++;
++        if (!force_refresh && listing_lookup(current_directory))
+             break;
+-        }
+-        force_refresh=0;
+-        cache_misses++;
+         draw_frame();
+         subtitle("Reading USB storage...");
+         footer("Please wait...");
+-        message("Reading USB directory", "(Direct Access mode)",
+-                C_TEXT);
+-        ui_row_colors(16, C_BG, C_DIM);
+-        ui_row_colors(17, C_BG, C_DIM);
+-        ui_row_colors(18, C_BG, C_DIM);
+-        show();
+-        diag_on = 1;
+-        diag_draw();
++        message("Reading USB directory", 0, C_TEXT);
+         r = da_enter(&dast);
+         if (r != DA_OK) {
+             hw_drive_off();
+-            diag_on = 0;
+             footer("RETURN / FIRE: retry");
+             message("Gotek did not respond in Direct Access mode.",
+                     "Check FlashFloppy v3+ and max-cyl=255",
+                     C_ERR);
+-            diag_static();
+             wait_fire();
+             continue;
+         }
+         own_slot = dast.current_index;
+-        n_entries = 0;
++        listing_start();
+         mem_set(slot_seen, 0, sizeof(slot_seen));
+         r = fat_scan_directory(current_directory, add_entry);
+-        hw_drive_off(); /* la tête reste au cylindre 255 */
+-        diag_on = 0;
++        hw_drive_off(); /* the head stays at cylinder 255 */
+         if (r != FAT_OK) {
+             footer("RETURN / FIRE: retry");
+             message(r == FAT_ERR_NOFS
+                     ? "USB storage not recognized (FAT required)."
+                     : "USB storage read error.", 0, C_ERR);
+-            diag_static();
+             wait_fire();
+             continue;
+         }
+-        sort_entries();
+-        cache_save(current_directory);
+-        last_reads=(uint16_t)(da_diag.reads-before_reads);
+-        last_retries=(uint16_t)(da_diag.cmd_retry-before_retries);
+-        last_blocks=(uint16_t)(da_diag.lba_ok-before_blocks);
++        listing_finish();
+         break;
+     }
+     {
+-        p = put_uint(buf, n_entries, 1);
+-        p = put_str(p, " entries in current folder");
+-        p = put_str(p, last_cache_hit ? "  CACHE HIT" : "  DISK");
+-        p = put_str(p, " rd "); p = put_uint(p,last_reads,1);
+-        p = put_str(p, " blk "); p = put_uint(p,last_blocks,1);
+-        p = put_str(p, " retry "); put_uint(p,last_retries,1);
+-        subtitle(buf);
+-        if (n_entries == 0) {
+-            footer("LEFT: parent folder   R: rescan");
+-            message("This folder contains no supported entries.",
+-                    "Use LEFT to return to parent.", C_TEXT);
+-        }
++        show_count();
+         return 0;
+     }
+ }
+ 
+ /* ------------------------------------------------------------------ */
+-/* Lancement                                                             */
++/* Launch                                                                */
+ 
+-/* v30: read-only on-card HxC V2 inspection. Never writes sectors. */
+-static uint32_t cfg_cluster, cfg_size;
+-extern int fat_v40_find_hxc(uint32_t *, uint32_t *, unsigned *, unsigned *);
+-static unsigned cfg_v40_seen, cfg_v40_matches;
+-static unsigned cfg_matches;
+-static int cfg_scan_rc;
+-static int cfg_fat_error;
+-static uint32_t cfg_header_lba;
+-static uint32_t cfg_saved_cluster;
+-static uint32_t cfg_after_scan, cfg_before_header, cfg_before_bitmap;
+-static int cfg_header_map_rc, cfg_bitmap_map_rc;
+-static uint8_t cfg_sector[DA_NR_DATA_SEC * DA_SEC_SZ] __attribute__((aligned(4)));
+-static uint8_t cfg_bitmap[DA_NR_DATA_SEC * DA_SEC_SZ] __attribute__((aligned(4)));
+-static uint8_t cfg_record[DA_NR_DATA_SEC * DA_SEC_SZ] __attribute__((aligned(4)));
+-static unsigned cfg_record_cluster, cfg_record_size, cfg_record_valid;
+-static unsigned cfg_signature_valid;
+-static unsigned cfg_header80, cfg_header81, cfg_header82, cfg_header83;
+-/* 0: missing, 1: valid sample layout, 2: malformed, 3: I/O error */
+-static int inspect_hxc(unsigned *count, unsigned *map)
+-{
+-    uint32_t lba;
+-    int r;
+-    cfg_scan_rc=99; cfg_v40_seen=cfg_v40_matches=0;
+-    cfg_matches=0; cfg_cluster=0; cfg_size=0; cfg_fat_error=0; cfg_header_lba=0; cfg_saved_cluster=0;
+-    cfg_after_scan=cfg_before_header=cfg_before_bitmap=0;
+-    cfg_header_map_rc=cfg_bitmap_map_rc=99;
+-    cfg_record_cluster=cfg_record_size=cfg_record_valid=0;
+-    cfg_signature_valid=0;
+-    cfg_header80=cfg_header81=cfg_header82=cfg_header83=0;
+-    r=da_enter(&dast);
+-    if (r!=DA_OK) return 11; /* E1 */
+-    r=fat_v40_find_hxc(&cfg_cluster,&cfg_size,&cfg_v40_seen,&cfg_v40_matches);
+-    cfg_matches=cfg_v40_matches;
+-    cfg_scan_rc=r;
+-    if (r!=FAT_OK) { hw_drive_off(); return 12; } /* E2 */
+-    cfg_after_scan=cfg_cluster;
+-    /* Fail closed before any mapping when the callback supplied bad metadata. */
+-    if (cfg_matches==1 && cfg_cluster<2) { hw_drive_off(); return 17; }
+-    if (!cfg_matches) { hw_drive_off(); return 0; }
+-    if (cfg_matches!=1 || cfg_size!=65536u || cfg_cluster<2) { hw_drive_off(); return 2; }
+-    cfg_saved_cluster=cfg_cluster;
+-    cfg_before_header=cfg_saved_cluster;
+-    if (cfg_before_header<2) { hw_drive_off(); return 17; }
+-    r=fat_file_sector_lba(cfg_saved_cluster,0,&lba);
+-    cfg_header_map_rc=r;
+-    if (r!=FAT_OK) { cfg_fat_error=r; hw_drive_off(); return 13; } /* E3 */
+-    cfg_header_lba=lba;
+-    if (da_read_lba(lba,cfg_sector)!=DA_OK) { hw_drive_off(); return 14; } /* E4 */
+-    /* The HxC V2 sample stores its slot count at offset 80. */
+-    if (cfg_sector[0]!='H' || cfg_sector[1]!='X' || cfg_sector[2]!='C' || cfg_sector[3]!='F' || cfg_sector[4]!='E' || cfg_sector[5]!='C' || cfg_sector[6]!='F' || cfg_sector[7]!='G' || cfg_sector[8]!='V' || cfg_sector[9]!='2') { hw_drive_off(); return 2; }
+-    cfg_signature_valid=1;
+-    cfg_header80=cfg_sector[80]; cfg_header81=cfg_sector[81];
+-    cfg_header82=cfg_sector[82]; cfg_header83=cfg_sector[83];
+-    *count=cfg_header80 | (cfg_header81<<8);
+-    cfg_before_bitmap=cfg_saved_cluster;
+-    if (cfg_before_bitmap<2) { hw_drive_off(); return 17; }
+-    r=fat_file_sector_lba(cfg_saved_cluster,2,&lba);
+-    cfg_bitmap_map_rc=r;
+-    if (r!=FAT_OK) { cfg_fat_error=r; hw_drive_off(); return 15; } /* E5 */
+-    if (da_read_lba(lba,cfg_bitmap)!=DA_OK) { hw_drive_off(); return 16; } /* E6 */
+-    *map=cfg_bitmap[0];
+-    r=fat_file_sector_lba(cfg_saved_cluster,3,&lba);
+-    if (r!=FAT_OK) { hw_drive_off(); return 15; }
+-    if (da_read_lba(lba,cfg_record)!=DA_OK) { hw_drive_off(); return 16; }
+-    /* Slot 1 is record index 1, at byte 64 of configuration sector 3. */
+-    if (cfg_record[64]=='a' && cfg_record[65]=='d' && cfg_record[66]=='f') {
+-        cfg_record_valid=1;
+-        cfg_record_cluster=(unsigned)cfg_record[68] | ((unsigned)cfg_record[69]<<8) | ((unsigned)cfg_record[70]<<16) | ((unsigned)cfg_record[71]<<24);
+-        cfg_record_size=(unsigned)cfg_record[72] | ((unsigned)cfg_record[73]<<8) | ((unsigned)cfg_record[74]<<16) | ((unsigned)cfg_record[75]<<24);
+-    }
+-    hw_drive_off();
+-    /* Conservative checks of the known HxC V2 samples. */
+-    if (*count>2 || (*map!=0 && *map!=0x40 && *map!=0x60)) return 2;
+-    return 1;
+-}
+-/* HxC V2 candidate slot record, constructed only in RAM.
+- * This is a format preview, not proof of mount compatibility. */
+-static uint8_t preview_record[64];
+-static int preview_slot_record(const struct entry *e)
+-{
+-    unsigned i;
+-    if (e->is_dir || e->cluster < 2 || e->file_size == 0) return 0;
+-    for (i=0;i<64;i++) preview_record[i]=0;
+-    preview_record[0]='a'; preview_record[1]='d'; preview_record[2]='f';
+-    preview_record[3]=0;
+-    for (i=0;i<4;i++) {
+-        preview_record[4+i]=(uint8_t)(e->cluster >> (i*8));
+-        preview_record[8+i]=(uint8_t)(e->file_size >> (i*8));
+-    }
+-    for (i=0;i<51 && e->raw_name[i];i++)
+-        preview_record[12+i]=(uint8_t)e->raw_name[i];
+-    return e->raw_name[i]==0;
+-}
+-/* v43: F10 preview only. No configuration writes or slot change. */
+-static void f10_preview(const struct entry *e)
+-{
+-    char b[80], *q;
+-    unsigned i;
+-    if (e->is_dir) {
+-        footer("F10 requires an ADF file   FIRE: return");
+-        message("Select an ADF, not a folder", 0, C_ERR);
+-        wait_fire();
+-        return;
+-    }
+-    if (!preview_slot_record(e)) {
+-        footer("FIRE: return");
+-        message("Cannot encode selected ADF", "Check cluster and filename length", C_ERR);
+-        wait_fire();
+-        return;
+-    }
+-    footer("READ ONLY: F10 preview, no mount   FIRE: return");
+-    message("F10 -> HxC slot 1 (preview)", e->raw_name, C_TEXT);
+-    q=put_str(b,"Cluster "); q=put_uint(q,(unsigned)e->cluster,1);
+-    q=put_str(q," bytes "); put_uint(q,(unsigned)e->file_size,1);
+-    ui_print(2,15,b);
+-    q=put_str(b,"Path: ");
+-    for (i=0; folder_path[i] && i<40; i++) *q++=folder_path[i];
+-    if (i && i<40) *q++='/';
+-    for (i=0; e->raw_name[i] && i<30; i++) *q++=e->raw_name[i];
+-    *q=0;
+-    ui_print_n(2,17,b,76);
+-    ui_print(2,19,"Candidate 64-byte HxC V2 record in RAM");
+-    ui_print(2,20,"No config update, no slot select, no reboot");
+-    show();
+-    wait_fire();
+-}
++/* Reboots only if the config was written and then read back identical. */
++/* F10 and FIRE: loads the marked images or, with none marked, this one. */
+ static void launch(const struct entry *e)
+ {
++    static struct mark one;
++    static struct ff_disk disk[FF_MAX_DISKS];
++    const struct mark *m = marks;
++    unsigned n = n_marks, i;
++    char b[80] __attribute__((aligned(4))), *q;
+     int r;
+-    if (e->is_dir) return;
+-    if (e->slot == 0xFFFF) {
+-        char b[80], *q;
+-        footer("READ ONLY: no image mounted   FIRE: return");
+-        message("ADF metadata (no mount)", e->raw_name, C_TEXT);
+-        q=put_str(b,"Cluster "); q=put_uint(q,(unsigned)e->cluster,1);
+-        q=put_str(q,"  bytes "); put_uint(q,(unsigned)e->file_size,1);
+-        ui_print(2,15,b);
+-        ui_print(2,17,"Path (display only):");
+-        {
+-            unsigned cfg_count=0, cfg_map=0;
+-            int cfg_result=inspect_hxc(&cfg_count,&cfg_map);
+-            char info[80], *q2;
+-            if (cfg_result==1) {
+-                q2=put_str(info,"HxC root: count "); q2=put_uint(q2,cfg_count,1);
+-                q2=put_str(q2,"  map 0x"); put_hex(q2,cfg_map,2);
+-            } else if (cfg_result==0) put_str(info,"HxC root: config not found");
+-            else if (cfg_result==2) put_str(info,"HxC root: unsupported/invalid config");
+-            else if (cfg_result==17) put_str(info,"HxC root: E7 invalid cluster");
+-            else if (cfg_result>=11 && cfg_result<=16) {
+-                q2=put_str(info,"HxC root: E");
+-                q2=put_uint(q2,(unsigned)(cfg_result-10),1);
+-                if (cfg_result==13 || cfg_result==15) {
+-                    q2=put_str(q2," FAT ");
+-                    q2=put_uint(q2,(unsigned)(-cfg_fat_error),1);
+-                    q2=put_str(q2," cl ");
+-                    put_uint(q2,(unsigned)cfg_saved_cluster,1);
+-                }
+-            } else put_str(info,"HxC root: read error");
+-                          /* v48: visible rows 14-21, no footer/status overlap. */
+-              ui_clear_rows(14,21);
+-              ui_print(2,14,"V49 HxC HEADER CHECK - READ ONLY");
+-              q2=put_str(info,"Result "); q2=put_uint(q2,(unsigned)cfg_result,1);
+-              q2=put_str(q2," signature "); put_uint(q2,cfg_signature_valid,1);
+-              ui_print(2,15,info);
+-              q2=put_str(info,"Count "); q2=put_uint(q2,cfg_count,1);
+-              q2=put_str(q2," bitmap 0x"); put_hex(q2,cfg_map,2);
+-              ui_print(2,16,info);
+-              q2=put_str(info,"Found "); q2=put_uint(q2,cfg_matches,1);
+-              q2=put_str(q2," seen "); q2=put_uint(q2,cfg_v40_seen,1);
+-              q2=put_str(q2," scan+10 "); put_uint(q2,(unsigned)(cfg_scan_rc+10),1);
+-              ui_print(2,17,info);
+-              q2=put_str(info,"CFG cluster "); q2=put_uint(q2,(unsigned)cfg_cluster,1);
+-              q2=put_str(q2," bytes "); put_uint(q2,(unsigned)cfg_size,1);
+-              ui_print(2,18,info);
+-              q2=put_str(info,"Slot1 type ");
+-              if (cfg_record_valid) q2=put_str(q2,"adf");
+-              else q2=put_str(q2,"empty/other");
+-              ui_print(2,19,info);
+-              q2=put_str(info,"Slot1 cluster "); put_uint(q2,cfg_record_cluster,1);
+-              ui_print(2,20,info);
+-              q2=put_str(info,"Slot1 bytes "); put_uint(q2,cfg_record_size,1);
+-              ui_print(2,21,info);
+-        }
+-        if (preview_slot_record(e)) {
+-            ui_print(2,23,"Slot 2 candidate: ADF record in RAM only");
+-        } else {
+-            ui_print(2,23,"Slot preview unavailable: filename/metadata limit");
++    if (!n) {
++        if (e->is_dir) {
++            footer("F10 requires an ADF file   FIRE: return");
++            message("Select an ADF, not a folder", 0, C_ERR);
++            wait_fire();
++            return;
++        }
++        set_mark(&one, e);
++        m = &one;
++        n = 1;
++    }
++    for (i = 0; i < n; i++)
++        disk[i] = m[i].disk;
++    if (n == 1) {
++        footer("Saving slot 1. Do not switch off.");
++        message("Loading:", m[0].name, C_HEAD_FG);
++    } else {
++        q = put_str(b, "Saving slots 1-");
++        q = put_uint(q, n, 1);
++        put_str(q, ". Do not switch off.");
++        footer(b);
++        message("Loading:", 0, C_HEAD_FG);
++        for (i = 0; i < n; i++) {
++            q = put_uint(b, i + 1, 1);
++            q = put_str(q, "  ");
++            put_str(q, m[i].name);
++            ui_print(5, 13 + (int)i, b);
+         }
+         show();
+-        wait_fire();
+-        return;
+     }
+-    footer("Loading...");
+-    message("Loading:", e->name, C_HEAD_FG);
+-    r = da_enter(&dast);
+-    if (r == DA_OK)
+-        r = da_select_image(e->slot);
+-    if (r != DA_OK) {
++    r = ff_launch(disk, n);
++    if (r != 0) {
+         hw_drive_off();
+         footer("RETURN / FIRE: back to menu");
+-        message("Gotek rejected the image change.",
+-                e->name, C_ERR);
++        message(ff_error_text(r), ff_writes_sent
++                ? "The slots may be partly saved. Check HXCSDFE.CFG before use."
++                : "Nothing was written.", C_ERR);
++        q = put_str(b, "Error ");
++        q = put_uint(q, (unsigned)-r, 1);
++        q = put_str(q, "  sectors sent ");
++        put_uint(q, ff_writes_sent, 1);
++        ui_center(15, b);
++        if (ff_missing_disk)
++            ui_center(17, m[ff_missing_disk - 1].name);
++        show();
+         wait_fire();
+         return;
+     }
+-    da_leave();           /* tête au cylindre 0 : FlashFloppy monte l'image */
+-    hw_delay_ms(1500);
++    da_leave();           /* head at cylinder 0: FlashFloppy mounts the image */
+     footer("If stuck: CTRL + Amiga + Amiga");
+-    message("Rebooting...", e->name, C_HEAD_FG);
+-    hw_delay_ms(200);
++    message("Rebooting...", m[0].name, C_HEAD_FG);
++    hw_delay_ms(300);     /* the original selector does not wait here at all */
+     hw_reboot();
+ }
+ 
+ /* ------------------------------------------------------------------ */
+ 
++/* F5: who wrote the code this program is built from. */
++static void credits(void)
++{
++    static const struct {
++        uint8_t row, name;            /* name: 1 = shown in the title colour */
++        const char *text;
++    } lines[] = {
++        {  3, 1, "Gotek Menu for Amiga 1000        OlivierS. (sohappy), France" },
++        {  4, 0, "The menu this browser grew from. MIT licence." },
++        {  5, 0, "github.com/sohappy/Gotek-Menu-for-Amiga-1000" },
++        {  7, 1, "FlashFloppy and its selector     Keir Fraser" },
++        {  8, 0, "The Gotek firmware, and the code that saves the slots." },
++        {  9, 0, "github.com/keirf/flashfloppy" },
++        { 11, 1, "HxC Floppy Emulator selector     Jean-Francois DEL NERO (HxC2001)" },
++        { 12, 0, "The original of the FlashFloppy selector. GPL v2 or later." },
++        { 13, 0, "hxc2001.com" },
++        { 15, 1, "FAT16/32 File IO Library         Ultra-Embedded.com" },
++        { 16, 0, "Finds the files for the saved slots." },
++        { 18, 1, "8x8 font                         Daniel Hepper" },
++        { 19, 0, "Public domain." },
++        { 21, 1, "Thank you for sharing your work!" },
++    };
++    unsigned i;
++    int k;
++    draw_frame();
++    subtitle("Credits");
++    footer("F5 / RETURN / FIRE: back to the list");
++    for (i = 0; i < sizeof(lines) / sizeof(lines[0]); i++) {
++        ui_row_colors(lines[i].row, C_BG, lines[i].name ? C_HEAD_FG : C_TEXT);
++        ui_print(lines[i].name ? 4 : 6, lines[i].row, lines[i].text);
++    }
++    show();
++    do {
++        hw_wait_frame();
++        k = hw_input();
++    } while (k != KEY_F5 && k != KEY_FIRE);
++}
++
+ int main(void)
+ {
+-    da_hook = diag_draw;
++    uint32_t size;
++    unsigned i;
++    pool = exec_grab(&size);          /* the last use of the system */
++    pool_end = pool + size;
++    for (i = 0; i < 256; i++)
++        fold[i] = lower((unsigned char)i);
+     hw_takeover();
+     ui_init(bitplane);
+     draw_frame();
+@@ -795,10 +897,17 @@
+ 
+     for (;;) {
+         int k;
+-        footer("UP/DOWN select  RETURN open  F10 preview slot 1  R rescan");
++        footer("RETURN open  F1 mark  F10/FIRE load  PGUP/PGDN page  R rescan  F5 credits");
+         draw_list();
+-        if (n_entries) update_selection(1);
+-        else show();
++        if (n_entries)
++            update_selection(1);
++        else {
++            footer("LEFT parent folder   R rescan   F5 credits");
++            status_line("");
++            message(n_skipped ? "Not enough memory to list this folder."
++                              : "This folder contains no supported entries.",
++                    "Use LEFT to return to parent.", C_TEXT);
++        }
+         for (;;) {
+             unsigned old = sel;
+             hw_wait_frame();
+@@ -817,19 +926,39 @@
+             else if (k == KEY_RIGHT && n_entries)
+                 sel = (sel + LIST_ROWS < n_entries) ? sel + LIST_ROWS
+                                                     : n_entries - 1;
++            else if ((k == KEY_PGUP || k == KEY_PGDN) && n_entries) {
++                page(k == KEY_PGDN);
++                update_selection(1);
++                continue;
++            }
+             else if (k == KEY_HOME)
+                 sel = 0;
+             else if (k == KEY_END && n_entries)
+                 sel = n_entries - 1;
+-            else if (k == KEY_F10 && n_entries) {
+-                f10_preview(&entries[order[sel]]);
++            else if (k == KEY_F1 && n_entries) {
++                const char *why = toggle_mark(item(order[sel]));
++                update_selection(1);
++                if (why) {
++                    status_line(why);
++                    show();
++                }
++            }
++            else if (k == KEY_F5) {
++                credits();
++                draw_frame();
++                show_count();
++                break;
++            }
++            else if (k == KEY_F10 && (n_entries || n_marks)) {
++                launch(item(order[sel]));
+                 draw_frame();
++                show_count();
+                 break;
+             }
+             else if (k == KEY_FIRE && n_entries) {
+-                const struct entry *chosen=&entries[order[sel]];
++                const struct entry *chosen=item(order[sel]);
+                 if (chosen->is_dir) {
+-                    if (directory_depth < DIR_DEPTH && path_enter(chosen->raw_name)) {
++                    if (directory_depth < DIR_DEPTH && path_enter(name_of(chosen))) {
+                         directory_stack[directory_depth++]=current_directory;
+                         current_directory=chosen->cluster;
+                         scan(); sel=top=0;
+@@ -841,10 +970,12 @@
+                 } else {
+                     launch(chosen);
+                     draw_frame();
++                    show_count();
+                 }
+                 break;
+             } else if (k == KEY_RESCAN) {
+                 force_refresh=1;
++                n_marks = 0;          /* the stick may have been changed */
+                 scan();
+                 sel = top = 0;
+                 break;

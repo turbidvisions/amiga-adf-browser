@@ -1,0 +1,58 @@
+--- original_v49/src/crt0.S
++++ src/crt0.S
+@@ -1,15 +1,15 @@
+ /*
+- * crt0.S : point d'entrée. Chargé n'importe où en Chip RAM par le bootblock.
+- * 1) applique la table de relocation (ajoutée par tools/build.py)
+- * 2) efface le BSS, installe notre pile, appelle main()
+- * hw_reboot : reset "magique" officiel Commodore (compatible A1000 / KS 1.x)
++ * crt0.S: entry point. Loaded anywhere in Chip RAM by the boot block.
++ * 1) applies the relocation table (added by tools/build.py)
++ * 2) clears the BSS, installs our stack, calls main()
++ * hw_reboot: Commodore's official "magic" reset (works on A1000 / KS 1.x)
+  */
+         .section .text.start,"ax"
+         .globl  _start
+ _start:
+         bra.w   1f
+-        .long   0               /* +4 : offset de la table de relocation */
+-        .long   0               /* +8 : nombre d'entrées */
++        .long   0               /* +4: offset of the relocation table */
++        .long   0               /* +8: number of entries */
+ 1:
+         lea     _start(%pc),%a0
+         move.l  %a0,%d1
+@@ -34,6 +34,25 @@
+ 6:      bra.s   6b
+ 
+         .text
++/* void *exec_grab(uint32_t *size): AllocMem(AvailMem(MEMF_LARGEST), 0) */
++        .globl  exec_grab
++exec_grab:
++        movem.l %d2/%a6,-(%sp)
++        move.l  4.w,%a6
++        move.l  #0x20000,%d1    /* MEMF_LARGEST */
++        jsr     -216(%a6)       /* AvailMem */
++        move.l  %d0,%d2
++        moveq   #0,%d1          /* any memory */
++        jsr     -198(%a6)       /* AllocMem */
++        tst.l   %d0
++        bne.s   1f
++        moveq   #0,%d2
++1:      move.l  12(%sp),%a0
++        move.l  %d2,(%a0)
++        move.l  %d0,%a0         /* GCC expects pointers in a0 */
++        movem.l (%sp)+,%d2/%a6
++        rts
++
+         .globl  hw_reboot
+ hw_reboot:
+         move.l  4.w,%a6
+@@ -43,5 +62,5 @@
+ magic:
+         lea     2.w,%a0
+         .balignw 4,0x4e71
+-        reset                   /* RESET et JMP dans le même mot long : */
+-        jmp     (%a0)           /* exécuté grâce au prefetch du 68000   */
++        reset                   /* RESET and JMP in the same longword:  */
++        jmp     (%a0)           /* runs thanks to the 68000's prefetch  */

@@ -1,0 +1,36 @@
+--- original_v49/src/libc.c
++++ src/libc.c
+@@ -1,11 +1,18 @@
+ /*
+- * libc.c : fonctions minimales (pas de bibliothèque C sur la cible).
++ * libc.c: minimal functions (there is no C library on the target).
+  */
+ #include "common.h"
+ 
+ void *mem_set(void *d, int c, size_t n)
+ {
+     uint8_t *p = d;
++    if (!((uintptr_t)p & 1)) {
++        uint32_t v = (uint8_t)c;
++        v |= v << 8;
++        v |= v << 16;
++        for (; n >= 4; n -= 4, p += 4)
++            *(uint32_t *)(void *)p = v;
++    }
+     while (n--)
+         *p++ = (uint8_t)c;
+     return d;
+@@ -29,11 +36,11 @@
+ }
+ 
+ #ifdef __mc68000__
+-/* GCC peut générer des appels implicites à memset/memcpy. */
++/* GCC may generate implicit calls to memset/memcpy. */
+ void *memset(void *d, int c, size_t n) { return mem_set(d, c, n); }
+ void *memcpy(void *d, const void *s, size_t n) { return mem_cpy(d, s, n); }
+ 
+-/* Arithmétique 32 bits pour 68000 (la libgcc du système vise le 68020). */
++/* 32-bit arithmetic for the 68000 (the system libgcc targets the 68020). */
+ unsigned long __mulsi3(unsigned long a, unsigned long b)
+ {
+     unsigned long r = 0;

@@ -1,2 +1,3 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+# Keep every file byte for byte. The FlashFloppy sources must stay identical
+# to the originals, and the build scripts must keep their line endings.
+* -text
